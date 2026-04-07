@@ -7,7 +7,7 @@ import {
   formatModelLabel,
 } from "./model-config";
 import { MAYRA_PROMPT } from "./prompt";
-import { LOCAL_GEMMA_MODEL, getWebLLMEngine } from "./webllm";
+import { LOCAL_GEMMA_MODEL, canAttemptLocalFallback, getWebLLMEngine } from "./webllm";
 
 type LLMMessage = Pick<StoreChatMessage, "role" | "content">;
 
@@ -429,9 +429,23 @@ export async function processUserMessage(userMessage: string, options: ProcessOp
         store.setRequestedModelLabel(metadata.requestedModelLabel);
       });
     } catch (apiError) {
-      console.warn("Gemma API unavailable, trying local WebLLM fallback.", apiError);
-      store.setStatusLabel("Preferred cloud model unavailable. Switching to local Gemma...");
+      const apiErrorMessage =
+        apiError instanceof Error ? apiError.message : "Cloud model request failed unexpectedly.";
+      const keyMissing = /Missing Gemini API key/i.test(apiErrorMessage);
+      const fallbackCheck = keyMissing
+        ? {
+            ok: false as const,
+            reason:
+              "Cloud API key is missing on the server, and local fallback is disabled on this device for speed.",
+          }
+        : await canAttemptLocalFallback();
 
+      if (!fallbackCheck.ok) {
+        throw new Error(fallbackCheck.reason || apiErrorMessage);
+      }
+
+      console.warn("Gemma API unavailable, trying local WebLLM fallback.", apiError);
+      store.setStatusLabel("Cloud unavailable. Starting local fallback...");
       result = await streamLocalGemma(llmMessages, handleChunk);
     }
 
