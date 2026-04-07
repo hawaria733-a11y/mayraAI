@@ -6,6 +6,7 @@ import { LOCAL_FALLBACK_MODEL } from "./model-config";
 export const LOCAL_GEMMA_MODEL = LOCAL_FALLBACK_MODEL;
 const MOBILE_DEVICE_PATTERN = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i;
 const ADAPTER_CHECK_TIMEOUT_MS = 1200;
+let blockedLocalFallbackReason: string | null = null;
 
 let engine: MLCEngine | null = null;
 let pendingEngine: Promise<MLCEngine> | null = null;
@@ -15,6 +16,13 @@ type FallbackCheckResult =
   | { ok: false; reason: string };
 
 export async function canAttemptLocalFallback(): Promise<FallbackCheckResult> {
+  if (blockedLocalFallbackReason) {
+    return {
+      ok: false,
+      reason: blockedLocalFallbackReason,
+    };
+  }
+
   if (typeof navigator === "undefined") {
     return {
       ok: false,
@@ -63,6 +71,12 @@ export async function canAttemptLocalFallback(): Promise<FallbackCheckResult> {
       reason: "WebGPU check failed for the local fallback engine.",
     };
   }
+}
+
+export function blockLocalFallback(reason: string) {
+  blockedLocalFallbackReason = reason;
+  engine = null;
+  pendingEngine = null;
 }
 
 export async function getWebLLMEngine(

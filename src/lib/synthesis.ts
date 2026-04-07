@@ -7,7 +7,7 @@ import {
   formatModelLabel,
 } from "./model-config";
 import { MAYRA_PROMPT } from "./prompt";
-import { LOCAL_GEMMA_MODEL, canAttemptLocalFallback, getWebLLMEngine } from "./webllm";
+import { LOCAL_GEMMA_MODEL, blockLocalFallback, canAttemptLocalFallback, getWebLLMEngine } from "./webllm";
 
 type LLMMessage = Pick<StoreChatMessage, "role" | "content">;
 
@@ -31,6 +31,26 @@ type StreamMetadata = {
 const MAX_HISTORY_MESSAGES = 3;
 const MAX_HISTORY_CHARS = 480;
 const SEARCH_TIMEOUT_MS = 1400;
+
+function getFriendlyErrorMessage(details: string) {
+  if (/Missing Gemini API key/i.test(details)) {
+    return "Mayra cloud API key is missing on the server.";
+  }
+
+  if (/A valid external Instance reference no longer exists/i.test(details)) {
+    return "Local fallback crashed in this browser, so it has been disabled for speed. Please refresh and try again.";
+  }
+
+  if (/WebGPU|GPU adapter|local fallback engine/i.test(details)) {
+    return "Local fallback is not available in this browser/device right now.";
+  }
+
+  if (/timed out/i.test(details)) {
+    return "Mayra cloud request timed out. Please try again.";
+  }
+
+  return details;
+}
 
 function makeSourceId(prefix: string) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -257,39 +277,49 @@ async function streamLocalGemma(
 ): Promise<{ content: string; model: AppModel; metadata: StreamMetadata }> {
   const store = useAppStore.getState();
 
-  const engine = await getWebLLMEngine((progress, text) => {
-    store.setStatusLabel(`Loading local fallback ${Math.round(progress * 100)}%`);
-    if (text) {
-      console.info(text);
+  try {
+    const engine = await getWebLLMEngine((progress, text) => {
+      store.setStatusLabel(`Loading local fallback ${Math.round(progress * 100)}%`);
+      if (text) {
+        console.info(text);
+      }
+    });
+
+    store.setStatusLabel("Running local Gemma fallback...");
+
+    const chunks = await engine.chat.completions.create({
+      messages: llmMessages,
+      temperature: 0.2,
+      stream: true,
+      stream_options: { include_usage: true },
+    });
+
+    let fullText = "";
+    for await (const chunk of chunks) {
+      const delta = chunk.choices[0]?.delta.content;
+      if (!delta) continue;
+      fullText += delta;
+      onChunk(delta);
     }
-  });
 
-  store.setStatusLabel("Running local Gemma fallback...");
+    return {
+      content: (await engine.getMessage()) || fullText.trim(),
+      model: "MAYRA_LOCAL",
+      metadata: {
+        modelLabel: formatModelLabel(LOCAL_GEMMA_MODEL),
+        providerLabel: LOCAL_PROVIDER_LABEL,
+        requestedModelLabel: null,
+      },
+    };
+  } catch (error) {
+    const details = error instanceof Error ? error.message : "Local fallback failed unexpectedly.";
 
-  const chunks = await engine.chat.completions.create({
-    messages: llmMessages,
-    temperature: 0.2,
-    stream: true,
-    stream_options: { include_usage: true },
-  });
+    if (/A valid external Instance reference no longer exists|WebGPU|GPU adapter/i.test(details)) {
+      blockLocalFallback("Local fallback is disabled in this browser because the GPU engine failed.");
+    }
 
-  let fullText = "";
-  for await (const chunk of chunks) {
-    const delta = chunk.choices[0]?.delta.content;
-    if (!delta) continue;
-    fullText += delta;
-    onChunk(delta);
+    throw new Error(getFriendlyErrorMessage(details));
   }
-
-  return {
-    content: (await engine.getMessage()) || fullText.trim(),
-    model: "MAYRA_LOCAL",
-    metadata: {
-      modelLabel: formatModelLabel(LOCAL_GEMMA_MODEL),
-      providerLabel: LOCAL_PROVIDER_LABEL,
-      requestedModelLabel: null,
-    },
-  };
 }
 
 function getRegenerateContext(messages: StoreChatMessage[], userMessage: string) {
@@ -441,7 +471,7 @@ export async function processUserMessage(userMessage: string, options: ProcessOp
         : await canAttemptLocalFallback();
 
       if (!fallbackCheck.ok) {
-        throw new Error(fallbackCheck.reason || apiErrorMessage);
+        throw new Error(getFriendlyErrorMessage(fallbackCheck.reason || apiErrorMessage));
       }
 
       console.warn("Gemma API unavailable, trying local WebLLM fallback.", apiError);
@@ -461,12 +491,10 @@ export async function processUserMessage(userMessage: string, options: ProcessOp
     });
   } catch (error) {
     console.error("Failed to process chat message", error);
-    const details = error instanceof Error ? error.message : "Unknown error";
+    const details = getFriendlyErrorMessage(error instanceof Error ? error.message : "Unknown error");
 
     store.updateMessage(assistantMessageId, {
-      content:
-        "Mayra could not complete that request right now. Check `GEMINI_API_KEY` or `GOOGLE_AI_API_KEY`, and if cloud models fail, open the app in a WebGPU-supported browser for local fallback.\n\n" +
-        `Details: ${details}`,
+      content: `Mayra could not complete that request right now.\n\nDetails: ${details}`,
       sources: extractedSources,
     });
   } finally {
