@@ -26,10 +26,10 @@ function ThinkingPreview() {
   const busy = store.isSearching || store.isThinking;
 
   const phases = store.isSearching
-    ? ["Reading your prompt", "Checking live sources", "Ranking fresh signals", "Preparing fast reply"]
-    : ["Reading your prompt", "Reasoning deeply", "Compressing answer", "Streaming to chat"];
+    ? ["Reading your prompt", "Checking live sources", "Preparing fast reply"]
+    : ["Reading your prompt", "Preparing reply", "Streaming to chat"];
 
-  const phaseIndex = Math.floor(elapsedMS / 680) % phases.length;
+  const phaseIndex = Math.floor(elapsedMS / 760) % phases.length;
   const elapsedLabel = elapsedMS >= 1000 ? `${(elapsedMS / 1000).toFixed(1)}s` : `${elapsedMS}ms`;
   const activePhase = phases[phaseIndex];
 
@@ -45,7 +45,7 @@ function ThinkingPreview() {
     const startedAt = performance.now();
     const interval = window.setInterval(() => {
       setElapsedMS(Math.round(performance.now() - startedAt));
-    }, 120);
+    }, 180);
 
     return () => {
       window.cancelAnimationFrame(resetFrame);
@@ -106,12 +106,12 @@ function ThinkingPreview() {
             <span>{elapsedLabel}</span>
           </div>
           <div className="mt-4 flex items-end gap-1.5">
-            {Array.from({ length: 12 }).map((_, index) => (
+            {Array.from({ length: 8 }).map((_, index) => (
               <span
                 key={index}
                 className="thinking-bar"
                 style={{
-                  animationDelay: `${index * 0.08}s`,
+                  animationDelay: `${index * 0.1}s`,
                   height: `${26 + ((index % 5) + 1) * 7}px`,
                 }}
               />
@@ -188,7 +188,7 @@ function Sidebar() {
       </AnimatePresence>
 
       <aside
-        className={`fixed inset-y-0 left-0 z-40 flex w-[86vw] max-w-[320px] flex-col border-r border-app-line bg-app-sidebar/92 px-3 py-4 backdrop-blur-xl transition-transform duration-300 md:static md:w-[290px] md:max-w-none md:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-40 flex min-h-0 w-[86vw] max-w-[320px] flex-col border-r border-app-line bg-app-sidebar/92 px-3 py-4 backdrop-blur-xl transition-transform duration-300 md:static md:w-[290px] md:max-w-none md:translate-x-0 ${
           store.sidebarOpen ? "translate-x-0" : "-translate-x-full"
         }`}
       >
@@ -398,7 +398,7 @@ function EmptyState({ onSuggestion }: { onSuggestion: (value: string) => void })
   ];
 
   return (
-    <div className="flex flex-1 items-center justify-center px-4 pb-36 pt-10 sm:pt-16">
+    <div className="flex flex-1 items-center justify-center px-4 pb-12 pt-10 sm:pt-16">
       <div className="w-full max-w-3xl text-center">
         <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-[24px] border border-app-line bg-app-surface shadow-[0_24px_60px_rgba(0,0,0,0.18)] sm:h-20 sm:w-20 sm:rounded-[28px]">
           <Bot size={30} className="text-app-accent sm:h-[34px] sm:w-[34px]" />
@@ -467,29 +467,67 @@ export default function ChatUI() {
   const [showScrollButton, setShowScrollButton] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const autoScrollRef = useRef(true);
 
   const messages = store.getMessages();
+  const lastMessage = messages[messages.length - 1];
+  const shouldShowScrollButton = messages.length > 0 && showScrollButton;
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, store.isSearching, store.isThinking]);
-
-  useEffect(() => {
-    const container = containerRef.current;
-    if (!container) {
+    const textarea = textareaRef.current;
+    if (!textarea) {
       return;
     }
-    const containerElement = container;
 
-    function handleScroll() {
-      const remaining =
-        containerElement.scrollHeight - containerElement.scrollTop - containerElement.clientHeight;
-      setShowScrollButton(remaining > 180);
+    textarea.style.height = "0px";
+    const nextHeight = Math.min(Math.max(textarea.scrollHeight, 60), 220);
+    textarea.style.height = `${nextHeight}px`;
+    textarea.style.overflowY = textarea.scrollHeight > 220 ? "auto" : "hidden";
+  }, [input]);
+
+  useEffect(() => {
+    if (!containerRef.current) {
+      return;
     }
 
-    containerElement.addEventListener("scroll", handleScroll);
-    return () => containerElement.removeEventListener("scroll", handleScroll);
+    function handleScroll() {
+      const container = containerRef.current;
+      if (!container) {
+        return;
+      }
+
+      const remaining = container.scrollHeight - container.scrollTop - container.clientHeight;
+      const pinnedToBottom = remaining <= 96;
+      autoScrollRef.current = pinnedToBottom;
+      setShowScrollButton(!pinnedToBottom);
+    }
+
+    handleScroll();
+    const container = containerRef.current;
+    container?.addEventListener("scroll", handleScroll, { passive: true });
+    return () => container?.removeEventListener("scroll", handleScroll);
   }, []);
+
+  useEffect(() => {
+    if (!lastMessage) {
+      autoScrollRef.current = true;
+      return;
+    }
+
+    if (!autoScrollRef.current && lastMessage.role !== "user") {
+      return;
+    }
+
+    const frame = window.requestAnimationFrame(() => {
+      endRef.current?.scrollIntoView({
+        behavior: lastMessage.role === "assistant" ? "auto" : "smooth",
+        block: "end",
+      });
+    });
+
+    return () => window.cancelAnimationFrame(frame);
+  }, [lastMessage, messages]);
 
   async function handleSend(override?: string) {
     const nextValue = (override ?? input).trim();
@@ -498,6 +536,8 @@ export default function ChatUI() {
     }
 
     setInput("");
+    autoScrollRef.current = true;
+    setShowScrollButton(false);
     await processUserMessage(nextValue);
   }
 
@@ -518,11 +558,11 @@ export default function ChatUI() {
   }
 
   return (
-    <div className="flex min-h-dvh bg-app-bg text-app-text">
+    <div className="flex h-dvh overflow-hidden bg-app-bg text-app-text">
       <Sidebar />
 
-      <main className="relative flex min-h-dvh min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-20 border-b border-app-line bg-app-bg/88 px-3 py-3 backdrop-blur-xl sm:px-4 md:px-6 md:py-4">
+      <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <header className="shrink-0 border-b border-app-line bg-app-bg/88 px-3 py-3 backdrop-blur-xl sm:px-4 md:px-6 md:py-4">
           <div className="mx-auto max-w-5xl">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-start gap-3">
@@ -574,11 +614,11 @@ export default function ChatUI() {
           </div>
         </header>
 
-        <div ref={containerRef} className="relative flex-1 overflow-y-auto">
+        <div ref={containerRef} className="relative min-h-0 flex-1 overflow-y-auto overscroll-y-contain">
           {messages.length === 0 ? (
             <EmptyState onSuggestion={(value) => void handleSend(value)} />
           ) : (
-            <div className="mx-auto w-full max-w-[1600px] pb-48 pt-2 sm:pb-44 sm:pt-4 xl:px-6">
+            <div className="mx-auto w-full max-w-[1600px] pb-6 pt-2 sm:pt-4 xl:px-6">
               {messages.map((message, index) => (
                 <MessageBubble
                   key={message.id}
@@ -596,22 +636,26 @@ export default function ChatUI() {
         </div>
 
         <AnimatePresence>
-          {showScrollButton ? (
+          {shouldShowScrollButton ? (
             <motion.button
               type="button"
               initial={{ opacity: 0, y: 12 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: 12 }}
-              onClick={() => endRef.current?.scrollIntoView({ behavior: "smooth" })}
-              className="absolute bottom-32 left-1/2 z-20 flex h-10 w-10 -translate-x-1/2 items-center justify-center rounded-full border border-app-line bg-app-surface text-app-text shadow-[0_18px_35px_rgba(0,0,0,0.25)] transition hover:border-app-accent/35 hover:bg-app-surface-strong sm:h-11 sm:w-11"
+              onClick={() => {
+                autoScrollRef.current = true;
+                endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+              }}
+              className="absolute bottom-24 left-1/2 z-20 flex h-10 w-10 -translate-x-1/2 items-center justify-center rounded-full border border-app-line bg-app-surface text-app-text shadow-[0_18px_35px_rgba(0,0,0,0.25)] transition hover:border-app-accent/35 hover:bg-app-surface-strong sm:bottom-28 sm:h-11 sm:w-11"
             >
               <ArrowDown size={17} />
             </motion.button>
           ) : null}
         </AnimatePresence>
 
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-[linear-gradient(180deg,rgba(15,19,17,0)_0%,rgba(15,19,17,0.72)_20%,rgba(15,19,17,0.98)_60%,rgba(15,19,17,1)_100%)] px-3 pb-[calc(0.9rem+env(safe-area-inset-bottom))] pt-10 sm:px-4 sm:pb-5 sm:pt-12 md:px-6">
-          <div className="pointer-events-auto mx-auto max-w-5xl">
+        <footer className="relative shrink-0 border-t border-app-line/60 bg-app-bg/92 px-3 pb-[calc(0.9rem+env(safe-area-inset-bottom))] pt-3 backdrop-blur-xl sm:px-4 sm:pb-5 md:px-6">
+          <div className="pointer-events-none absolute inset-x-0 top-0 h-16 -translate-y-full bg-[linear-gradient(180deg,rgba(15,19,17,0)_0%,rgba(15,19,17,0.68)_72%,rgba(15,19,17,0.92)_100%)]" />
+          <div className="mx-auto max-w-5xl">
             <form
               onSubmit={(event) => {
                 event.preventDefault();
@@ -621,6 +665,7 @@ export default function ChatUI() {
             >
               <div className="flex items-end gap-3">
                 <textarea
+                  ref={textareaRef}
                   value={input}
                   onChange={(event) => setInput(event.target.value)}
                   onKeyDown={handleKeyDown}
@@ -645,7 +690,7 @@ export default function ChatUI() {
               </div>
             </form>
           </div>
-        </div>
+        </footer>
       </main>
     </div>
   );

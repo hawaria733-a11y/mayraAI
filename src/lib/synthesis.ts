@@ -28,9 +28,9 @@ type StreamMetadata = {
   requestedModelLabel: string | null;
 };
 
-const MAX_HISTORY_MESSAGES = 4;
-const MAX_HISTORY_CHARS = 700;
-const SEARCH_TIMEOUT_MS = 2200;
+const MAX_HISTORY_MESSAGES = 3;
+const MAX_HISTORY_CHARS = 480;
+const SEARCH_TIMEOUT_MS = 1400;
 
 function makeSourceId(prefix: string) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -77,25 +77,13 @@ async function fetchDDG(query: string) {
 
 function shouldUseWebSearch(userMessage: string) {
   const lowerMessage = userMessage.toLowerCase();
+  const explicitSearch = /\b(wikipedia|duckduckgo|search|search online|search web|look up|lookup)\b/.test(
+    lowerMessage,
+  );
+  const hardRealtime = /\b(latest|breaking|live|right now|current|recent)\b/.test(lowerMessage);
+  const realtimeTopic = /\b(news|price|weather|score|stock|forecast)\b/.test(lowerMessage);
 
-  const realtimeSignals = [
-    "latest",
-    "news",
-    "live",
-    "right now",
-    "breaking",
-    "price",
-    "weather",
-    "score",
-    "wikipedia",
-    "search",
-    "look up",
-    "search online",
-    "search web",
-    "duckduckgo",
-  ];
-
-  return realtimeSignals.some((term) => lowerMessage.includes(term));
+  return explicitSearch || realtimeTopic || (hardRealtime && /\b(news|price|weather|score|update)\b/.test(lowerMessage));
 }
 
 function trimHistoryContent(content: string) {
@@ -185,6 +173,25 @@ async function readTextStream(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let fullText = "";
+  let pendingChunk = "";
+  let frameId: number | null = null;
+
+  const flushChunk = () => {
+    frameId = null;
+    if (!pendingChunk) {
+      return;
+    }
+
+    onChunk(pendingChunk);
+    pendingChunk = "";
+  };
+
+  const queueChunk = (chunkText: string) => {
+    pendingChunk += chunkText;
+    if (frameId === null) {
+      frameId = window.requestAnimationFrame(flushChunk);
+    }
+  };
 
   while (true) {
     const { value, done } = await reader.read();
@@ -194,13 +201,18 @@ async function readTextStream(
     if (!chunk) continue;
 
     fullText += chunk;
-    onChunk(chunk);
+    queueChunk(chunk);
   }
 
   const tail = decoder.decode();
   if (tail) {
     fullText += tail;
-    onChunk(tail);
+    queueChunk(tail);
+  }
+
+  if (frameId !== null) {
+    window.cancelAnimationFrame(frameId);
+    flushChunk();
   }
 
   const trimmed = fullText.trim();
