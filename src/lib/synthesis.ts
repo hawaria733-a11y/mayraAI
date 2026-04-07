@@ -1,0 +1,451 @@
+import { useAppStore, SourceCard } from "../store";
+import type { AppModel, ChatMessage as StoreChatMessage } from "../store";
+import {
+  CLOUD_PROVIDER_LABEL,
+  LOCAL_PROVIDER_LABEL,
+  PREFERRED_CLOUD_MODEL,
+  formatModelLabel,
+} from "./model-config";
+import { MAYRA_PROMPT } from "./prompt";
+import { LOCAL_GEMMA_MODEL, getWebLLMEngine } from "./webllm";
+
+type LLMMessage = Pick<StoreChatMessage, "role" | "content">;
+
+type SearchPayload = {
+  success?: boolean;
+  answer?: string;
+  source?: string;
+  error?: string;
+};
+
+type ProcessOptions = {
+  regenerate?: boolean;
+};
+
+type StreamMetadata = {
+  modelLabel: string;
+  providerLabel: string;
+  requestedModelLabel: string | null;
+};
+
+const MAX_HISTORY_MESSAGES = 4;
+const MAX_HISTORY_CHARS = 700;
+const SEARCH_TIMEOUT_MS = 2200;
+
+function makeSourceId(prefix: string) {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+async function fetchSearchResult(endpoint: string, query: string): Promise<SearchPayload | null> {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(`${endpoint}?q=${encodeURIComponent(query)}`, {
+      cache: "no-store",
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      return null;
+    }
+
+    return (await response.json()) as SearchPayload;
+  } catch (error) {
+    console.error(`Search request failed for ${endpoint}`, error);
+    return null;
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+}
+
+async function fetchWiki(query: string) {
+  const payload = await fetchSearchResult("/api/wikipedia", query);
+  if (payload?.success && payload.answer) {
+    return { answer: payload.answer, source: payload.source ?? "https://en.wikipedia.org" };
+  }
+  return null;
+}
+
+async function fetchDDG(query: string) {
+  const payload = await fetchSearchResult("/api/duckduckgo", query);
+  if (payload?.success && payload.answer) {
+    return { answer: payload.answer, source: payload.source ?? "https://duckduckgo.com" };
+  }
+  return null;
+}
+
+function shouldUseWebSearch(userMessage: string) {
+  const lowerMessage = userMessage.toLowerCase();
+
+  const realtimeSignals = [
+    "latest",
+    "news",
+    "live",
+    "right now",
+    "breaking",
+    "price",
+    "weather",
+    "score",
+    "wikipedia",
+    "search",
+    "look up",
+    "search online",
+    "search web",
+    "duckduckgo",
+  ];
+
+  return realtimeSignals.some((term) => lowerMessage.includes(term));
+}
+
+function trimHistoryContent(content: string) {
+  const normalized = content.replace(/\s+/g, " ").trim();
+  if (normalized.length <= MAX_HISTORY_CHARS) {
+    return normalized;
+  }
+
+  return `...${normalized.slice(-MAX_HISTORY_CHARS)}`;
+}
+
+function getInstantReply(userMessage: string) {
+  const normalized = userMessage.toLowerCase().trim();
+
+  const creatorPatterns = [
+    /who (created|made|built|developed) you/,
+    /who made you/,
+    /who made u/,
+    /who build you/,
+    /who built you/,
+    /who is your creator/,
+    /who is your developer/,
+    /tumh(e|ei)? kisne banaya/,
+    /tumhara creator/,
+    /tumhara developer/,
+    /kisne banaya/,
+    /\bcreator\b/,
+    /\bdeveloper\b/,
+  ];
+
+  if (creatorPatterns.some((pattern) => pattern.test(normalized))) {
+    return "Mujhe Aryan Sir ne banaya hai.";
+  }
+
+  if (/\b(your name|who are you|tum kaun ho|what is your name)\b/.test(normalized)) {
+    return "Main Mayra AI hoon.";
+  }
+
+  return null;
+}
+
+function buildLLMMessages(userMessage: string, historyMessages: LLMMessage[], synthesizedContext: string) {
+  const messages: LLMMessage[] = [{ role: "system", content: MAYRA_PROMPT }];
+
+  if (synthesizedContext) {
+    messages.push({
+      role: "system",
+      content:
+        `Fresh live context from DuckDuckGo and Wikipedia:\n${synthesizedContext}\n\n` +
+        "Use these live notes when they help, and mention uncertainty instead of guessing.",
+    });
+  }
+
+  messages.push(
+    ...historyMessages.slice(-MAX_HISTORY_MESSAGES).map((message) => ({
+      ...message,
+      content: trimHistoryContent(message.content),
+    })),
+  );
+  messages.push({ role: "user", content: userMessage });
+
+  return messages;
+}
+
+async function readTextStream(
+  response: Response,
+  onChunk: (chunkText: string) => void,
+): Promise<string> {
+  if (!response.ok) {
+    const details = await response.text();
+    let parsedDetails = "";
+
+    try {
+      const payload = JSON.parse(details) as { error?: string; details?: string };
+      parsedDetails =
+        [payload.error, payload.details].filter(Boolean).join(": ") ||
+        `Chat route failed with status ${response.status}`;
+    } catch {}
+
+    throw new Error(parsedDetails || details || `Chat route failed with status ${response.status}`);
+  }
+
+  if (!response.body) {
+    throw new Error("Streaming is not available in this browser.");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let fullText = "";
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+
+    const chunk = decoder.decode(value, { stream: true });
+    if (!chunk) continue;
+
+    fullText += chunk;
+    onChunk(chunk);
+  }
+
+  const tail = decoder.decode();
+  if (tail) {
+    fullText += tail;
+    onChunk(tail);
+  }
+
+  const trimmed = fullText.trim();
+  if (!trimmed) {
+    throw new Error("Cloud route returned an empty response.");
+  }
+
+  return trimmed;
+}
+
+async function streamGemmaApi(
+  llmMessages: LLMMessage[],
+  onChunk: (chunkText: string) => void,
+  onMetadata?: (metadata: StreamMetadata) => void,
+): Promise<{ content: string; model: AppModel; metadata: StreamMetadata }> {
+  const response = await fetch("/api/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messages: llmMessages }),
+  });
+
+  const metadata: StreamMetadata = {
+    modelLabel: formatModelLabel(response.headers.get("X-Mayra-Model") ?? PREFERRED_CLOUD_MODEL),
+    providerLabel: response.headers.get("X-Mayra-Provider") ?? CLOUD_PROVIDER_LABEL,
+    requestedModelLabel: formatModelLabel(
+      response.headers.get("X-Mayra-Requested-Model") ?? PREFERRED_CLOUD_MODEL,
+    ),
+  };
+
+  onMetadata?.(metadata);
+  const content = await readTextStream(response, onChunk);
+  return {
+    content,
+    model: "MAYRA_CLOUD",
+    metadata,
+  };
+}
+
+async function streamLocalGemma(
+  llmMessages: LLMMessage[],
+  onChunk: (chunkText: string) => void,
+): Promise<{ content: string; model: AppModel; metadata: StreamMetadata }> {
+  const store = useAppStore.getState();
+
+  const engine = await getWebLLMEngine((progress, text) => {
+    store.setStatusLabel(`Loading local fallback ${Math.round(progress * 100)}%`);
+    if (text) {
+      console.info(text);
+    }
+  });
+
+  store.setStatusLabel("Running local Gemma fallback...");
+
+  const chunks = await engine.chat.completions.create({
+    messages: llmMessages,
+    temperature: 0.2,
+    stream: true,
+    stream_options: { include_usage: true },
+  });
+
+  let fullText = "";
+  for await (const chunk of chunks) {
+    const delta = chunk.choices[0]?.delta.content;
+    if (!delta) continue;
+    fullText += delta;
+    onChunk(delta);
+  }
+
+  return {
+    content: (await engine.getMessage()) || fullText.trim(),
+    model: "MAYRA_LOCAL",
+    metadata: {
+      modelLabel: formatModelLabel(LOCAL_GEMMA_MODEL),
+      providerLabel: LOCAL_PROVIDER_LABEL,
+      requestedModelLabel: null,
+    },
+  };
+}
+
+function getRegenerateContext(messages: StoreChatMessage[], userMessage: string) {
+  const lastUserIndex = [...messages].map((message) => message.role).lastIndexOf("user");
+
+  if (lastUserIndex === -1) {
+    return null;
+  }
+
+  const assistantMessage = messages.slice(lastUserIndex + 1).find((message) => message.role === "assistant");
+  const historyMessages = messages.slice(0, lastUserIndex).map(({ role, content }) => ({ role, content }));
+
+  return {
+    assistantMessageId: assistantMessage?.id,
+    historyMessages,
+    userMessage: messages[lastUserIndex]?.content ?? userMessage,
+  };
+}
+
+export async function processUserMessage(userMessage: string, options: ProcessOptions = {}) {
+  const store = useAppStore.getState();
+
+  if (!store.activeConversationId) {
+    store.createConversation();
+  }
+
+  const currentMessages = useAppStore.getState().getMessages();
+  const regenerateContext = options.regenerate ? getRegenerateContext(currentMessages, userMessage) : null;
+
+  const historyMessages: LLMMessage[] = regenerateContext
+    ? regenerateContext.historyMessages
+    : currentMessages.map(({ role, content }) => ({ role, content }));
+
+  const promptText = regenerateContext?.userMessage ?? userMessage.trim();
+  if (!promptText) {
+    return;
+  }
+
+  let assistantMessageId = regenerateContext?.assistantMessageId;
+
+  if (!options.regenerate) {
+    store.addMessage({ role: "user", content: promptText });
+  }
+
+  if (!assistantMessageId) {
+    assistantMessageId = store.addMessage({
+      role: "assistant",
+      content: "",
+      sources: [],
+    });
+  } else {
+    store.updateMessage(assistantMessageId, { content: "", sources: [] });
+  }
+
+  store.setLatencyMS(null);
+  store.setFirstTokenMS(null);
+  store.setIsSearching(false);
+  store.setIsThinking(false);
+  store.setStatusLabel(null);
+  store.setActiveModel("MAYRA_CLOUD");
+  store.setActiveProviderLabel(CLOUD_PROVIDER_LABEL);
+  store.setActiveModelLabel(formatModelLabel(PREFERRED_CLOUD_MODEL));
+  store.setRequestedModelLabel(formatModelLabel(PREFERRED_CLOUD_MODEL));
+
+  let synthesizedContext = "";
+  const extractedSources: SourceCard[] = [];
+  const instantReply = getInstantReply(promptText);
+
+  if (instantReply) {
+    store.setLatencyMS(1);
+    store.setFirstTokenMS(1);
+    store.setActiveModel("MAYRA_CLOUD");
+    store.updateMessage(assistantMessageId, {
+      content: instantReply,
+      sources: [],
+    });
+    return;
+  }
+
+  try {
+    if (shouldUseWebSearch(promptText)) {
+      store.setIsSearching(true);
+      store.setStatusLabel("Checking live sources only when needed...");
+
+      const [wikiResult, ddgResult] = await Promise.all([fetchWiki(promptText), fetchDDG(promptText)]);
+
+      if (wikiResult?.answer) {
+        synthesizedContext += `\n[WIKIPEDIA]\n${wikiResult.answer}\nSource: ${wikiResult.source}\n`;
+        extractedSources.push({
+          id: makeSourceId("wiki"),
+          sourceType: "WIKIPEDIA",
+          title: "Wikipedia",
+          url: wikiResult.source,
+          snippet: wikiResult.answer.slice(0, 140),
+        });
+      }
+
+      if (ddgResult?.answer) {
+        synthesizedContext += `\n[DUCKDUCKGO]\n${ddgResult.answer}\nSource: ${ddgResult.source}\n`;
+        extractedSources.push({
+          id: makeSourceId("ddg"),
+          sourceType: "DUCKDUCKGO",
+          title: "DuckDuckGo",
+          url: ddgResult.source,
+          snippet: ddgResult.answer.slice(0, 140),
+        });
+      }
+
+      store.updateMessage(assistantMessageId, { sources: extractedSources });
+    }
+
+    store.setIsSearching(false);
+    store.setIsThinking(true);
+    store.setStatusLabel("Generating a fast answer...");
+
+    const llmMessages = buildLLMMessages(promptText, historyMessages, synthesizedContext);
+    const startTime = performance.now();
+    let firstTokenCaptured = false;
+
+    const handleChunk = (chunkText: string) => {
+      if (!firstTokenCaptured && chunkText.trim()) {
+        firstTokenCaptured = true;
+        store.setFirstTokenMS(Math.max(1, Math.round(performance.now() - startTime)));
+        store.setStatusLabel("Reply streaming...");
+      }
+
+      useAppStore.getState().appendMessageContent(assistantMessageId, chunkText, extractedSources);
+    };
+
+    let result: { content: string; model: AppModel; metadata: StreamMetadata };
+
+    try {
+      result = await streamGemmaApi(llmMessages, handleChunk, (metadata) => {
+        store.setActiveModel("MAYRA_CLOUD");
+        store.setActiveProviderLabel(metadata.providerLabel);
+        store.setActiveModelLabel(metadata.modelLabel);
+        store.setRequestedModelLabel(metadata.requestedModelLabel);
+      });
+    } catch (apiError) {
+      console.warn("Gemma API unavailable, trying local WebLLM fallback.", apiError);
+      store.setStatusLabel("Preferred cloud model unavailable. Switching to local Gemma...");
+
+      result = await streamLocalGemma(llmMessages, handleChunk);
+    }
+
+    const latency = Math.round(performance.now() - startTime);
+    store.setLatencyMS(latency);
+    store.setActiveModel(result.model);
+    store.setActiveProviderLabel(result.metadata.providerLabel);
+    store.setActiveModelLabel(result.metadata.modelLabel);
+    store.setRequestedModelLabel(result.metadata.requestedModelLabel);
+    store.updateMessage(assistantMessageId, {
+      content: result.content || "Mayra could not generate a response just now.",
+      sources: extractedSources,
+    });
+  } catch (error) {
+    console.error("Failed to process chat message", error);
+    const details = error instanceof Error ? error.message : "Unknown error";
+
+    store.updateMessage(assistantMessageId, {
+      content:
+        "Mayra could not complete that request right now. Check `GEMINI_API_KEY` or `GOOGLE_AI_API_KEY`, and if cloud models fail, open the app in a WebGPU-supported browser for local fallback.\n\n" +
+        `Details: ${details}`,
+      sources: extractedSources,
+    });
+  } finally {
+    store.setIsSearching(false);
+    store.setIsThinking(false);
+    store.setStatusLabel(null);
+  }
+}
