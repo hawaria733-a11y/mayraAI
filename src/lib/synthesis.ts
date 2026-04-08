@@ -31,10 +31,19 @@ type StreamMetadata = {
 const MAX_HISTORY_MESSAGES = 3;
 const MAX_HISTORY_CHARS = 480;
 const SEARCH_TIMEOUT_MS = 1400;
+const CLOUD_RETRY_DELAY_MS = 180;
 
 function getFriendlyErrorMessage(details: string) {
   if (/Missing Gemini API key/i.test(details)) {
     return "Mayra cloud API key is missing on the server.";
+  }
+
+  if (/Cloud models are unavailable right now|RESOURCE_EXHAUSTED|quota|429/i.test(details)) {
+    return "Mayra cloud is busy right now. Please try again in a moment.";
+  }
+
+  if (/503|UNAVAILABLE|overloaded|temporarily unavailable/i.test(details)) {
+    return "Mayra cloud is temporarily unavailable right now. Please try again in a moment.";
   }
 
   if (/A valid external Instance reference no longer exists/i.test(details)) {
@@ -54,6 +63,25 @@ function getFriendlyErrorMessage(details: string) {
 
 function makeSourceId(prefix: string) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function sleep(ms: number) {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function combineFailureMessage(apiErrorMessage: string, fallbackReason?: string) {
+  const cloudMessage = getFriendlyErrorMessage(apiErrorMessage);
+
+  if (!fallbackReason) {
+    return cloudMessage;
+  }
+
+  const fallbackMessage = getFriendlyErrorMessage(fallbackReason);
+  if (cloudMessage === fallbackMessage) {
+    return cloudMessage;
+  }
+
+  return `${cloudMessage} ${fallbackMessage}`;
 }
 
 async function fetchSearchResult(endpoint: string, query: string): Promise<SearchPayload | null> {
@@ -371,9 +399,13 @@ export async function processUserMessage(userMessage: string, options: ProcessOp
       sources: [],
     });
   } else {
-    store.updateMessage(assistantMessageId, { content: "", sources: [] });
-  }
 
+    const existingMessage = currentMessages.find((m) => m.id === assistantMessageId);
+    store.updateMessage(assistantMessageId, { 
+      content: "", 
+      sources: existingMessage?.sources || [] 
+    });
+  }
   store.setLatencyMS(null);
   store.setFirstTokenMS(null);
   store.setIsSearching(false);
@@ -438,6 +470,7 @@ export async function processUserMessage(userMessage: string, options: ProcessOp
     const llmMessages = buildLLMMessages(promptText, historyMessages, synthesizedContext);
     const startTime = performance.now();
     let firstTokenCaptured = false;
+    let receivedAnyChunk = false;
 
     const handleChunk = (chunkText: string) => {
       if (!firstTokenCaptured && chunkText.trim()) {
@@ -446,10 +479,14 @@ export async function processUserMessage(userMessage: string, options: ProcessOp
         store.setStatusLabel("Reply streaming...");
       }
 
+      if (chunkText) {
+        receivedAnyChunk = true;
+      }
+
       useAppStore.getState().appendMessageContent(assistantMessageId, chunkText, extractedSources);
     };
 
-    let result: { content: string; model: AppModel; metadata: StreamMetadata };
+    let result: { content: string; model: AppModel; metadata: StreamMetadata } | null = null;
 
     try {
       result = await streamGemmaApi(llmMessages, handleChunk, (metadata) => {
@@ -459,8 +496,40 @@ export async function processUserMessage(userMessage: string, options: ProcessOp
         store.setRequestedModelLabel(metadata.requestedModelLabel);
       });
     } catch (apiError) {
-      const apiErrorMessage =
+      let apiErrorMessage =
         apiError instanceof Error ? apiError.message : "Cloud model request failed unexpectedly.";
+
+      if (!receivedAnyChunk) {
+        store.setStatusLabel("Cloud retrying once...");
+
+        try {
+          await sleep(CLOUD_RETRY_DELAY_MS);
+          result = await streamGemmaApi(llmMessages, handleChunk, (metadata) => {
+            store.setActiveModel("MAYRA_CLOUD");
+            store.setActiveProviderLabel(metadata.providerLabel);
+            store.setActiveModelLabel(metadata.modelLabel);
+            store.setRequestedModelLabel(metadata.requestedModelLabel);
+          });
+        } catch (retryError) {
+          apiErrorMessage =
+            retryError instanceof Error ? retryError.message : "Cloud model retry failed unexpectedly.";
+        }
+      }
+
+      if (result) {
+        const latency = Math.round(performance.now() - startTime);
+        store.setLatencyMS(latency);
+        store.setActiveModel(result.model);
+        store.setActiveProviderLabel(result.metadata.providerLabel);
+        store.setActiveModelLabel(result.metadata.modelLabel);
+        store.setRequestedModelLabel(result.metadata.requestedModelLabel);
+        store.updateMessage(assistantMessageId, {
+          content: result.content || "Mayra could not generate a response just now.",
+          sources: extractedSources,
+        });
+        return;
+      }
+
       const keyMissing = /Missing Gemini API key/i.test(apiErrorMessage);
       const fallbackCheck = keyMissing
         ? {
@@ -471,12 +540,16 @@ export async function processUserMessage(userMessage: string, options: ProcessOp
         : await canAttemptLocalFallback();
 
       if (!fallbackCheck.ok) {
-        throw new Error(getFriendlyErrorMessage(fallbackCheck.reason || apiErrorMessage));
+        throw new Error(combineFailureMessage(apiErrorMessage, fallbackCheck.reason));
       }
 
       console.warn("Gemma API unavailable, trying local WebLLM fallback.", apiError);
       store.setStatusLabel("Cloud unavailable. Starting local fallback...");
       result = await streamLocalGemma(llmMessages, handleChunk);
+    }
+
+    if (!result) {
+      throw new Error("Mayra could not generate a response just now.");
     }
 
     const latency = Math.round(performance.now() - startTime);

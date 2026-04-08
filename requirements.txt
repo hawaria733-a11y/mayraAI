@@ -1,0 +1,8 @@
+python-dotenv
+livekit
+livekit-agents
+livekit-plugins-google
+livekit-plugins-silero
+livekit-plugins-noise-cancellation
+#   .venv\scripts\activate
+# python main.py console

@@ -35,6 +35,13 @@ type ModelAttempt = {
   status?: number;
 };
 
+class UpstreamModelError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UpstreamModelError";
+  }
+}
+
 function getPreferredModel() {
   return process.env.MAYRA_CLOUD_MODEL?.trim() || PREFERRED_CLOUD_MODEL;
 }
@@ -157,7 +164,7 @@ async function openUpstreamStream(messages: LLMMessage[]) {
     }
   }
 
-  throw new Error(formatAttemptSummary(attempts));
+  throw new UpstreamModelError(formatAttemptSummary(attempts));
 }
 
 export async function POST(request: Request) {
@@ -272,6 +279,10 @@ export async function POST(request: Request) {
     });
   } catch (error) {
     const details = error instanceof Error ? error.message : "Unknown error";
-    return NextResponse.json({ error: "Chat route failed", details }, { status: 500 });
+    const status = error instanceof UpstreamModelError ? 503 : 500;
+    const errorMessage =
+      error instanceof UpstreamModelError ? "Cloud models are unavailable right now." : "Chat route failed";
+
+    return NextResponse.json({ error: errorMessage, details }, { status });
   }
 }
